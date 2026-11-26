@@ -1,12 +1,12 @@
 services:
+  transcribot-telegram:
+    build: .
+    container_name: transcribot-telegram
+    restart: unless-stopped
+    env_file: .env
   transcribot:
     build: .
     container_name: transcribot
-    restart: unless-stopped
-    env_file: .env
-  transcribot-http:
-    build: .
-    container_name: transcribot-http
     env_file: .env
     command: ["uv", "run", "--no-sync", "uvicorn", "web:app", "--host", "0.0.0.0", "--port", "8790"]
     networks: [home_network]
