@@ -4,11 +4,11 @@ services:
     container_name: transcribot
     restart: unless-stopped
     env_file: .env
-  transcribot-web:
+  transcribot-http:
     build: .
-    container_name: transcribot-web
+    container_name: transcribot-http
     env_file: .env
-    command: ["uv", "run", "--no-sync", "uvicorn", "web:app", "--host", "0.0.0.0", "--port", "8000"]
+    command: ["uv", "run", "--no-sync", "uvicorn", "web:app", "--host", "0.0.0.0", "--port", "8790"]
     networks: [home_network]
     restart: unless-stopped
 
