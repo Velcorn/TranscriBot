@@ -57,29 +57,4 @@ uv run main.py
 Send `/start`, then send or forward any voice message or audio file. The bot replies with the transcript.
 
 Any OpenAI-compatible `/audio/transcriptions` endpoint can be used by changing `OVH_URL` in
-`whisper.py` and `WHISPER_MODEL`.
-
-## HTTP endpoint
-
-Set `HTTP_TOKEN` in the Compose environment file to a value of at least 32 characters
-(`openssl rand -hex 32` generates one). The HTTP service listens on
-`192.168.188.8:8790` and is reachable over the LAN or WireGuard.
-
-```bash
-curl -H "Authorization: Bearer ${HTTP_TOKEN}" \
-  -F 'file=@recording.ogg' http://192.168.188.8:8790/transcribe
-```
-
-Repeat `-F 'file=@...'` to send multiple recordings in one request. The service
-accepts up to 50 MB total per request and returns plain text in upload order.
-
-In HTTP Shortcuts, create a shortcut with method POST and URL
-`http://192.168.188.8:8790/transcribe`. In **Request Body / Parameters**, choose
-**Parameters (form-data)** and add a **Single File** or **Multiple Files**
-parameter named `file`. Choose the shared files when the shortcut runs from
-the share sheet. To show the shortcut directly in the share sheet on Android
-11 or later, enable **Direct Share** in **Trigger & Execution Settings**.
-Set the `Authorization` header to `Bearer <HTTP_TOKEN>`. Under **Response
-Handling**, choose to show the response in a dialog. To copy the transcript
-to the clipboard instead, add `copyToClipboard(response.body)` to the
-**Run on Success** script.
+`main.py` and `WHISPER_MODEL`.
