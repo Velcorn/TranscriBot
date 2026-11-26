@@ -10,7 +10,8 @@ never logs message contents.
 ## Setup
 
 1. `cp .env.example .env` and fill in `OVH_API_KEY` and `SIGNAL_NUMBER` (your own number, `+49…`).
-2. Start only signal-cli: `docker compose up -d signal-cli`
+2. Create the data dir as your user (else Docker makes it root-owned and signal-cli fails):
+   `mkdir -m 700 signal-cli-config`, then start only signal-cli: `docker compose up -d signal-cli`
 3. Fetch the link QR code (no ports are published, so use a throwaway curl container):
    ```
    docker run --rm --network home_network curlimages/curl -s \
