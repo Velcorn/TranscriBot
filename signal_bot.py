@@ -166,13 +166,27 @@ async def _transcribe_attachment(client: httpx.AsyncClient, attachment: dict) ->
 
 
 async def _send_reply(
-    client: httpx.AsyncClient, own_number: str, message: str, timestamp: int | None
-) -> None:
+    client: httpx.AsyncClient,
+    own_number: str,
+    message: str,
+    timestamp: int | None,
+    edit_timestamp: int | None = None,
+) -> int | None:
     payload = {"number": own_number, "recipients": [own_number], "message": message}
     if timestamp is not None:
         payload.update(quote_timestamp=timestamp, quote_author=own_number)
+    if edit_timestamp is not None:
+        payload["edit_timestamp"] = edit_timestamp
     response = await client.post("/v2/send", json=payload)
     response.raise_for_status()
+    try:
+        result = response.json()
+        sent_timestamp = result.get("timestamp") if isinstance(result, dict) else None
+        if type(sent_timestamp) in (int, str):
+            return int(sent_timestamp)
+    except ValueError:
+        pass
+    return None
 
 
 async def _process_note(
@@ -183,6 +197,12 @@ async def _process_note(
     redactions: tuple[str, ...],
 ) -> None:
     LOG.info("accepted note-to-self, %d audio attachments", len(attachments))
+    placeholder_timestamp = None
+    try:
+        placeholder_timestamp = await _send_reply(client, own_number, "Transcribing…", timestamp)
+    except Exception as error:
+        _log_error("Transcribing placeholder", error, redactions)
+
     quote_timestamp = timestamp
     message = ""
     try:
@@ -190,12 +210,15 @@ async def _process_note(
         reply = "\n\n---\n\n".join(text for text in transcripts if text) or "(no speech detected)"
         LOG.info("reply length: %d characters", len(reply))
         for message in split_message(reply):
-            await _send_reply(client, own_number, message, quote_timestamp)
+            edit_timestamp = placeholder_timestamp if quote_timestamp is not None else None
+            await _send_reply(client, own_number, message, quote_timestamp, edit_timestamp)
             quote_timestamp = None
     except Exception as error:
         _log_error("Transcription or reply", error, redactions, message)
         try:
-            await _send_reply(client, own_number, "Transcription failed, see logs.", quote_timestamp)
+            await _send_reply(
+                client, own_number, "Transcription failed, see logs.", timestamp, placeholder_timestamp
+            )
         except Exception as reply_error:
             _log_error("Failure notification", reply_error, redactions)
 
