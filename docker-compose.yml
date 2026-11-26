@@ -1,6 +1,24 @@
 services:
+  signal-cli:
+    image: bbernhard/signal-cli-rest-api:latest
+    container_name: signal-cli
+    environment:
+      MODE: json-rpc
+    volumes:
+      - ./signal-cli-config:/home/.local/share/signal-cli
+    networks:
+      - home_network
+    restart: unless-stopped
   transcribot:
     build: .
     container_name: transcribot
-    restart: unless-stopped
     env_file: .env
+    networks:
+      - home_network
+    depends_on:
+      - signal-cli
+    restart: unless-stopped
+
+networks:
+  home_network:
+    external: true

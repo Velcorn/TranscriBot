@@ -3,5 +3,5 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev
-COPY main.py whisper.py ./
-CMD ["uv", "run", "--no-sync", "main.py"]
+COPY whisper.py signal_bot.py ./
+CMD ["uv", "run", "--no-sync", "signal_bot.py"]

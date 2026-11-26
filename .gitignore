@@ -140,3 +140,4 @@ dist/
 
 # Add your project-specific ignores below this line
 *config.ini
+signal-cli-config/
