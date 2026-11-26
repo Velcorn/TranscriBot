@@ -4,4 +4,5 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev
 COPY main.py ./
+COPY whisper.py web.py ./
 CMD ["uv", "run", "--no-sync", "main.py"]

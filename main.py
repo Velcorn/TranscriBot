@@ -7,13 +7,10 @@ import httpx
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
+from whisper import transcribe
+
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-OVH_API_KEY = os.environ["OVH_API_KEY"]
 ALLOWED_USER_ID = int(os.environ["ALLOWED_USER_ID"])
-WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "whisper-large-v3-turbo")
-# Empty = let Whisper auto-detect the language per message (handles German and English).
-LANGUAGE = os.environ.get("LANGUAGE", "").strip()
-OVH_URL = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/audio/transcriptions"
 
 # Telegram allows 4096 chars per message; leave some headroom.
 CHUNK_SIZE = 4000
@@ -36,23 +33,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Forward any voice message or audio file to me, and I'll transcribe it for you "
         "using the OVHcloud Whisper API."
     )
-
-
-async def transcribe(path: Path) -> str:
-    """Sends the audio file to the OVHcloud Whisper endpoint and returns the text."""
-    data = {"model": WHISPER_MODEL}
-    if LANGUAGE:
-        data["language"] = LANGUAGE
-    async with httpx.AsyncClient(timeout=300) as client:
-        with path.open("rb") as f:
-            r = await client.post(
-                OVH_URL,
-                headers={"Authorization": f"Bearer {OVH_API_KEY}"},
-                data=data,
-                files={"file": (path.name, f)},
-            )
-    r.raise_for_status()
-    return r.json()["text"].strip()
 
 
 async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
