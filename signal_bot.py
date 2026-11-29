@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -11,13 +12,18 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import quote
 
 import httpx
+import pymupdf
 from websockets import connect
 from websockets.exceptions import InvalidStatus, WebSocketException
+
+from dienstplan import DienstplanError, Shift, build_ics, ics_filename, merge_shifts, parse_pdf
 
 
 LOG = logging.getLogger(__name__)
 MESSAGE_LIMIT = 2000
 DEDUPE_LIMIT = 200
+PDF_SIZE_LIMIT = 20 * 1024 * 1024
+CALENDAR_IMPORT_URL = "https://account.proton.me/u/2/calendar/import-export"
 REMOTE_DELETE_WINDOW = 24 * 60 * 60
 DELETE_POLL = 60
 DESTINATION_FIELDS = ("destination", "destinationNumber", "destinationUuid", "destinationServiceId")
@@ -40,7 +46,7 @@ def _has_other_recipient(message: dict, own_ids: tuple[str, ...]) -> bool:
 
 def extract_note_to_self(
     msg: dict, own_number: str, own_uuid: str | None = None
-) -> tuple[int, list[dict]] | None:
+) -> tuple[int, list[dict], list[dict]] | None:
     if not isinstance(msg, dict):
         return None
     envelope = msg.get("envelope")
@@ -81,13 +87,25 @@ def extract_note_to_self(
     attachments = message.get("attachments")
     if type(timestamp) is not int or not isinstance(attachments, list):
         return None
-    audio = [
-        attachment for attachment in attachments
-        if isinstance(attachment, dict)
-        and isinstance(attachment.get("contentType"), str)
-        and attachment["contentType"].startswith("audio/")
-    ]
-    return (timestamp, audio) if audio else None
+    audio, pdfs = [], []
+    for attachment in attachments:
+        if not isinstance(attachment, dict):
+            continue
+        content_type = attachment.get("contentType")
+        if not isinstance(content_type, str):
+            continue
+        if content_type.startswith("audio/"):
+            audio.append(attachment)
+            continue
+        mime_type = content_type.split(";", 1)[0].strip().lower()
+        filename = attachment.get("filename")
+        if mime_type == "application/pdf" or (
+            mime_type == "application/octet-stream"
+            and isinstance(filename, str)
+            and filename.lower().endswith(".pdf")
+        ):
+            pdfs.append(attachment)
+    return (timestamp, audio, pdfs) if audio or pdfs else None
 
 
 def split_message(text: str) -> list[str]:
@@ -113,19 +131,27 @@ async def _own_uuid(client: httpx.AsyncClient, own_number: str) -> str | None:
 
 
 def _log_error(
-    operation: str, error: Exception, redactions: tuple[str, ...], message: str = ""
+    operation: str,
+    error: Exception,
+    redactions: tuple[str, ...] = (),
+    message: str = "",
+    *,
+    include_body: bool = True,
 ) -> None:
-    if isinstance(error, httpx.HTTPStatusError):
-        response = error.response
-        content_type = response.headers.get("content-type", "").lower()
-        body = response.text if not content_type.startswith(("audio/", "application/octet-stream")) else ""
-        status = response.status_code
-    elif isinstance(error, InvalidStatus):
-        status = error.response.status_code
-        body = (error.response.body or b"").decode("utf-8", errors="replace")
-    else:
+    if not isinstance(error, (httpx.HTTPStatusError, InvalidStatus)):
         LOG.error("%s failed (%s)", operation, type(error).__name__)
         return
+
+    response = error.response
+    status = response.status_code
+    if not include_body:
+        LOG.error("%s failed (HTTP %s)", operation, status)
+        return
+    if isinstance(error, httpx.HTTPStatusError):
+        content_type = response.headers.get("content-type", "").lower()
+        body = response.text if not content_type.startswith(("audio/", "application/octet-stream")) else ""
+    else:
+        body = (response.body or b"").decode("utf-8", errors="replace")
 
     private_values = {
         form
@@ -174,12 +200,21 @@ async def _send_reply(
     message: str,
     timestamp: int | None,
     edit_timestamp: int | None = None,
+    *,
+    calendar: tuple[str, bytes] | None = None,
 ) -> int | None:
     payload = {"number": own_number, "recipients": [own_number], "message": message}
     if timestamp is not None:
         payload.update(quote_timestamp=timestamp, quote_author=own_number)
     if edit_timestamp is not None:
         payload["edit_timestamp"] = edit_timestamp
+    if calendar is not None:
+        filename, data = calendar
+        # signal-cli-rest-api parses the filename as a MIME parameter.
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", filename):
+            filename = json.dumps(filename, ensure_ascii=False)
+        encoded = base64.b64encode(data).decode("ascii")
+        payload["base64_attachments"] = [f"data:text/calendar;filename={filename};base64,{encoded}"]
     response = await client.post("/v2/send", json=payload)
     response.raise_for_status()
     try:
@@ -238,7 +273,11 @@ async def _process_note(
 
 
 async def _delete_attachments(
-    client: httpx.AsyncClient, attachments: list[dict], redactions: tuple[str, ...]
+    client: httpx.AsyncClient,
+    attachments: list[dict],
+    redactions: tuple[str, ...] = (),
+    *,
+    include_body: bool = True,
 ) -> None:
     for attachment in attachments:
         attachment_id = attachment.get("id")
@@ -248,7 +287,7 @@ async def _delete_attachments(
             response = await client.delete(f"/v1/attachments/{quote(attachment_id, safe='')}")
             response.raise_for_status()
         except Exception as error:
-            _log_error("Attachment delete", error, redactions)
+            _log_error("Attachment delete", error, redactions, include_body=include_body)
 
 
 class DeleteSchedule:
@@ -346,6 +385,161 @@ class DeleteSchedule:
                 pass
 
 
+async def _download_pdf(client: httpx.AsyncClient, attachment: dict) -> bytes:
+    attachment_id = attachment.get("id")
+    if not isinstance(attachment_id, str) or attachment_id in {"", ".", ".."}:
+        raise DienstplanError("missing or invalid attachment ID")
+
+    data = bytearray()
+    async with client.stream(
+        "GET", f"/v1/attachments/{quote(attachment_id, safe='')}", headers={"Accept-Encoding": "identity"}
+    ) as response:
+        response.raise_for_status()
+        async for chunk in response.aiter_bytes():
+            if len(data) + len(chunk) > PDF_SIZE_LIMIT:
+                raise DienstplanError("PDF exceeds 20 MB")
+            data.extend(chunk)
+    return bytes(data)
+
+
+class DienstplanBatch:
+    """Process received PDFs in order, independently of the voice-note queue."""
+
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        own_number: str,
+        employee: str,
+        debounce: float,
+        deletes: DeleteSchedule | None = None,
+        audio_delay: int = 0,
+        transcript_delay: int = 0,
+    ) -> None:
+        self.client = client
+        self.own_number = own_number
+        self.employee = employee
+        self.debounce = debounce
+        self.deletes = deletes
+        self.audio_delay = audio_delay
+        self.transcript_delay = transcript_delay
+        self.queue: asyncio.Queue[tuple[int, list[dict], bool]] = asyncio.Queue()
+        self.seen: dict[int, None] = {}
+        self.deadline: float | None = None
+        self.pending_count = 0
+        self._clear()
+
+    def _clear(self) -> None:
+        self.shifts: list[list[Shift]] = []
+        self.status_timestamp: int | None = None
+        self.processed = 0
+        self.received = 0
+        self.failures: list[str] = []
+
+    def add(self, timestamp: int, attachments: list[dict], *, delete_note: bool = True) -> None:
+        if not attachments or timestamp in self.seen:
+            return
+        self.seen[timestamp] = None
+        if len(self.seen) > DEDUPE_LIMIT:
+            del self.seen[next(iter(self.seen))]
+        self.pending_count += len(attachments)
+        self.deadline = asyncio.get_running_loop().time() + self.debounce
+        self.queue.put_nowait((timestamp, attachments, delete_note))
+
+    def _schedule_reply_delete(self, timestamp: int | None) -> None:
+        if self.deletes is not None and timestamp is not None:
+            self.deletes.add([timestamp], self.transcript_delay)
+
+    async def _edit_status(self, text: str) -> None:
+        if self.status_timestamp is None:
+            return
+        try:
+            await _send_reply(self.client, self.own_number, text, None, self.status_timestamp)
+        except Exception as error:
+            _log_error("Dienstplan status edit", error, include_body=False)
+
+    async def _process(self, timestamp: int, attachments: list[dict], delete_note: bool) -> None:
+        count = len(attachments)
+        LOG.info("Dienstplan: received %d PDFs", count)
+        if self.received == 0:
+            label = "PDF" if count == 1 else "PDFs"
+            try:
+                self.status_timestamp = await _send_reply(
+                    self.client, self.own_number, f"Dienstplan: {count} {label} received…", timestamp
+                )
+                self._schedule_reply_delete(self.status_timestamp)
+            except Exception as error:
+                _log_error("Dienstplan status send", error, include_body=False)
+
+        self.pending_count -= count
+        self.received += count
+        for attachment in attachments:
+            try:
+                try:
+                    data = await _download_pdf(self.client, attachment)
+                finally:
+                    await _delete_attachments(self.client, [attachment], include_body=False)
+                self.shifts.append(await asyncio.to_thread(parse_pdf, data, self.employee))
+            except DienstplanError as error:
+                self.failures.append(str(error))
+            except Exception as error:
+                _log_error("Dienstplan PDF processing", error, include_body=False)
+                self.failures.append("see logs")
+            else:
+                self.processed += 1
+            await self._edit_status(self._progress())
+        if delete_note and self.deletes is not None:
+            self.deletes.add([timestamp], self.audio_delay)
+
+    def _progress(self) -> str:
+        total = self.received + self.pending_count
+        text = f"Dienstplan: {self.processed}/{total} PDFs processed"
+        if self.failures:
+            reasons = ", ".join(dict.fromkeys(self.failures))
+            text += f" – {len(self.failures)} failed: {reasons}"
+        return text
+
+    async def _flush(self) -> None:
+        shifts = merge_shifts(self.shifts)
+        if not shifts:
+            await self._edit_status(f"{self._progress()}. No shifts found.")
+            self._clear()
+            return
+
+        first_week = shifts[0].date.isocalendar().week
+        last_week = shifts[-1].date.isocalendar().week
+        try:
+            filename = ics_filename(shifts, self.employee)
+            calendar = await asyncio.to_thread(build_ics, shifts, self.employee)
+            await self._edit_status(
+                f"✅ {len(shifts)} shifts, KW {first_week}–{last_week}. Import: {CALENDAR_IMPORT_URL}"
+            )
+            timestamp = await _send_reply(
+                self.client, self.own_number, "", None, calendar=(filename, calendar)
+            )
+        except Exception as error:
+            _log_error("Dienstplan calendar send", error, include_body=False)
+            await self._edit_status("Dienstplan: send failed; forward any PDF again to retry")
+            return
+        self._schedule_reply_delete(timestamp)
+        LOG.info("Dienstplan: sent calendar with %d shifts", len(shifts))
+        self._clear()
+
+    async def run(self) -> None:
+        while True:
+            try:
+                async with asyncio.timeout_at(self.deadline):
+                    note = await self.queue.get()
+            except TimeoutError:
+                if self.queue.empty():
+                    self.deadline = None
+                    await self._flush()
+                continue
+            try:
+                await self._process(*note)
+            finally:
+                self.queue.task_done()
+
+
 async def _process_queue(
     queue: asyncio.Queue[tuple[int, list[dict]]],
     client: httpx.AsyncClient,
@@ -378,6 +572,7 @@ async def _receive(
     own_number: str,
     own_uuid: str | None,
     redactions: tuple[str, ...],
+    dienstplan: DienstplanBatch | None = None,
 ) -> None:
     backoff = 1
     while True:
@@ -392,7 +587,11 @@ async def _receive(
                         continue
                     note = extract_note_to_self(message, own_number, own_uuid)
                     if note is not None:
-                        queue.put_nowait(note)
+                        timestamp, audio, pdfs = note
+                        if audio:
+                            queue.put_nowait((timestamp, audio))
+                        if pdfs and dienstplan is not None:
+                            dienstplan.add(timestamp, pdfs, delete_note=not audio)
         except (OSError, TimeoutError, WebSocketException) as error:
             _log_error("Signal websocket", error, redactions)
         LOG.info("disconnected from Signal, reconnecting in %d seconds", backoff)
@@ -422,6 +621,19 @@ async def main() -> None:
             delays[name] = int(value) if value else default
         except ValueError:
             raise SystemExit(f"{name} must be a whole number of seconds.") from None
+    employee = os.environ.get("DIENSTPLAN_EMPLOYEE", "").strip()
+    debounce = 20.0
+    if employee:
+        # MuPDF diagnostics can include text extracted from a roster.
+        pdf_diagnostics = logging.Logger("pymupdf")
+        pdf_diagnostics.disabled = True
+        pymupdf.set_messages(pylogging_logger=pdf_diagnostics)
+        try:
+            debounce = float(os.environ.get("DIENSTPLAN_DEBOUNCE", "").strip() or "20")
+            if not math.isfinite(debounce) or debounce < 0:
+                raise ValueError
+        except ValueError:
+            raise SystemExit("DIENSTPLAN_DEBOUNCE must be a non-negative number of seconds.") from None
     deletes = DeleteSchedule(Path(os.environ.get("STATE_DIR") or "/app/data") / "pending_deletes.json")
 
     basic_auth = ""
@@ -444,7 +656,14 @@ async def main() -> None:
                 queue, client, own_number, redactions,
                 deletes, delays["AUDIO_DELETE_AFTER"], delays["TRANSCRIPT_DELETE_AFTER"],
             ))
-            await _receive(ws_url, queue, own_number, own_uuid, redactions)
+            dienstplan = None
+            if employee:
+                dienstplan = DienstplanBatch(
+                    client, own_number, employee, debounce, deletes,
+                    delays["AUDIO_DELETE_AFTER"], delays["TRANSCRIPT_DELETE_AFTER"],
+                )
+                tasks.create_task(dienstplan.run())
+            await _receive(ws_url, queue, own_number, own_uuid, redactions, dienstplan)
 
 
 if __name__ == "__main__":
