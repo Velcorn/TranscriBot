@@ -1,19 +1,12 @@
 import asyncio
-import base64
 import json
-from datetime import datetime
-from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
-from icalendar import Calendar
 
-import signal_bot
 import whisper
-from dienstplan import Shift
 from signal_bot import (
     DeleteSchedule,
-    DienstplanBatch,
     _delete_attachments,
     _process_note,
     extract_note_to_self,
@@ -45,7 +38,7 @@ def voice_note():
 
 def test_sync_voice_note_to_self_by_number(voice_note):
     attachments = voice_note["envelope"]["syncMessage"]["sentMessage"]["attachments"]
-    assert extract_note_to_self(voice_note, OWN_NUMBER, None) == (TIMESTAMP, attachments, [])
+    assert extract_note_to_self(voice_note, OWN_NUMBER, None) == (TIMESTAMP, attachments)
 
 
 def test_sync_voice_note_to_self_by_uuid(voice_note):
@@ -59,7 +52,6 @@ def test_sync_voice_note_to_self_by_uuid(voice_note):
     assert extract_note_to_self(voice_note, OWN_NUMBER, OWN_UUID) == (
         TIMESTAMP,
         sent_message["attachments"],
-        [],
     )
 
 
@@ -95,113 +87,7 @@ def test_data_message_fallback():
             "dataMessage": {"attachments": attachments},
         },
     }
-    assert extract_note_to_self(message, OWN_NUMBER, None) == (TIMESTAMP, attachments, [])
-
-
-@pytest.mark.parametrize("mixed", [False, True])
-def test_extract_pdf_note_to_self(voice_note, mixed):
-    sent = voice_note["envelope"]["syncMessage"]["sentMessage"]
-    audio = sent["attachments"] if mixed else []
-    pdfs = [
-        {"id": "roster", "contentType": "application/pdf"},
-        {"id": "second", "contentType": "application/octet-stream", "filename": "Roster.PDF"},
-    ]
-    sent["attachments"] = audio + pdfs + [{"id": "unrelated", "contentType": "image/png"}]
-    assert extract_note_to_self(voice_note, OWN_NUMBER, OWN_UUID) == (TIMESTAMP, audio, pdfs)
-    sent["destinationNumber"] = OTHER_NUMBER
-    assert extract_note_to_self(voice_note, OWN_NUMBER, OWN_UUID) is None
-    sent["destinationNumber"] = OWN_NUMBER
-    sent["groupInfo"] = {"groupId": "group"}
-    assert extract_note_to_self(voice_note, OWN_NUMBER, OWN_UUID) is None
-
-
-@pytest.mark.parametrize("fail_first_send", [False, True])
-@pytest.mark.parametrize("first_count, first_status", [(1, "1 PDF"), (2, "2 PDFs")])
-def test_dienstplan_batch(monkeypatch, tmp_path, fail_first_send, first_count, first_status):
-    berlin = ZoneInfo("Europe/Berlin")
-    employee = "Äda Beispiel"
-
-    def parse_pdf(data, name):
-        assert name == employee
-        number = int(data)
-        if number == 4:
-            return []
-        day = 2 if number <= 2 else 3
-        return [Shift(
-            datetime(2026, 3, day, tzinfo=berlin),
-            datetime(2026, 3, day, 7 + number, tzinfo=berlin),
-            datetime(2026, 3, day, 17, tzinfo=berlin),
-        )]
-
-    monkeypatch.setattr(signal_bot, "parse_pdf", parse_pdf)
-
-    async def scenario():
-        statuses, uploads, deleted = [], [], []
-        failed = asyncio.Event()
-        delivered = asyncio.Event()
-        status_id = TIMESTAMP + 100
-        attachment_message_id = status_id + 1
-        deletes = DeleteSchedule(tmp_path / "pending_deletes.json")
-
-        async def handler(request):
-            if request.method == "GET":
-                return httpx.Response(200, content=request.url.path.rsplit("/", 1)[1].encode())
-            if request.method == "DELETE":
-                deleted.append(request.url.path.rsplit("/", 1)[1])
-                return httpx.Response(204)
-            assert request.method == "POST"
-            assert request.url.path == "/v2/send"
-            payload = json.loads(request.content)
-            if "base64_attachments" in payload:
-                uploads.append(payload)
-                if fail_first_send and len(uploads) == 1:
-                    return httpx.Response(500)
-                delivered.set()
-                return httpx.Response(201, json=[{"timestamp": str(attachment_message_id)}])
-            statuses.append(payload)
-            if "forward any PDF again to retry" in payload["message"]:
-                failed.set()
-            return httpx.Response(201, json=[{"timestamp": str(status_id)}])
-
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(handler), base_url="http://signal.test"
-        ) as client:
-            batch = DienstplanBatch(
-                client, OWN_NUMBER, employee, 0.01,
-                deletes=deletes, audio_delay=300, transcript_delay=1800,
-            )
-            worker = asyncio.create_task(batch.run())
-            try:
-                pdfs = [{"id": str(number), "contentType": "application/pdf"} for number in range(1, 5)]
-                batch.add(TIMESTAMP, pdfs[:first_count])
-                batch.add(TIMESTAMP + 1, pdfs[first_count:3])
-                if fail_first_send:
-                    await asyncio.wait_for(failed.wait(), 2)
-                    batch.add(TIMESTAMP + 2, [pdfs[3]])
-                await asyncio.wait_for(delivered.wait(), 2)
-            finally:
-                worker.cancel()
-                await asyncio.gather(worker, return_exceptions=True)
-
-        assert statuses[0]["message"] == f"Dienstplan: {first_status} received…"
-        assert statuses[0]["quote_timestamp"] == TIMESTAMP
-        assert "edit_timestamp" not in statuses[0]
-        assert all(payload["edit_timestamp"] == status_id for payload in statuses[1:])
-        assert any("3/3 PDFs processed" in payload["message"] for payload in statuses)
-        assert "✅ 2 shifts, KW 10–10." in statuses[-1]["message"]
-        assert deleted == (["1", "2", "3", "4"] if fail_first_send else ["1", "2", "3"])
-        assert len(uploads) == (2 if fail_first_send else 1)
-        [attachment] = uploads[-1]["base64_attachments"]
-        prefix, encoded = attachment.rsplit(";base64,", 1)
-        assert prefix == 'data:text/calendar;filename="Äda Beispiel_KW10-10.ics"'
-        events = Calendar.from_ical(base64.b64decode(encoded)).walk("VEVENT")
-        assert [event.decoded("DTSTART").hour for event in events] == [9, 10]
-        scheduled = json.loads((tmp_path / "pending_deletes.json").read_text())
-        assert {TIMESTAMP, TIMESTAMP + 1, status_id, attachment_message_id} <= {
-            entry["timestamp"] for entry in scheduled
-        }
-
-    asyncio.run(scenario())
+    assert extract_note_to_self(message, OWN_NUMBER, None) == (TIMESTAMP, attachments)
 
 
 def test_split_long_message():
@@ -225,7 +111,7 @@ def test_split_long_message():
     ],
 )
 def test_process_note(voice_note, monkeypatch, caplog, transcript, placeholder_response, edit_timestamp):
-    timestamp, attachments, _ = extract_note_to_self(voice_note, OWN_NUMBER)
+    timestamp, attachments = extract_note_to_self(voice_note, OWN_NUMBER)
     sent = []
     base_payload = {"number": OWN_NUMBER, "recipients": [OWN_NUMBER]}
     quote_fields = {"quote_timestamp": timestamp, "quote_author": OWN_NUMBER}
@@ -269,7 +155,7 @@ def test_process_note(voice_note, monkeypatch, caplog, transcript, placeholder_r
 
 
 def test_process_note_returns_new_message_timestamps(voice_note, monkeypatch):
-    timestamp, attachments, _ = extract_note_to_self(voice_note, OWN_NUMBER)
+    timestamp, attachments = extract_note_to_self(voice_note, OWN_NUMBER)
     responses = iter([
         httpx.Response(201, json=[{"timestamp": str(TIMESTAMP + 1)}]),
         httpx.Response(201, json=[{"timestamp": str(TIMESTAMP + 2)}]),
