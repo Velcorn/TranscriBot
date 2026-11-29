@@ -4,4 +4,5 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev
 COPY whisper.py signal_bot.py ./
+RUN mkdir -p /app/data
 CMD ["uv", "run", "--no-sync", "signal_bot.py"]

@@ -5,6 +5,7 @@ import logging
 import mimetypes
 import os
 import re
+import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import quote
@@ -17,6 +18,8 @@ from websockets.exceptions import InvalidStatus, WebSocketException
 LOG = logging.getLogger(__name__)
 MESSAGE_LIMIT = 2000
 DEDUPE_LIMIT = 200
+REMOTE_DELETE_WINDOW = 24 * 60 * 60
+DELETE_POLL = 60
 DESTINATION_FIELDS = ("destination", "destinationNumber", "destinationUuid", "destinationServiceId")
 RECIPIENT_FIELDS = (*DESTINATION_FIELDS, "recipient", "recipientNumber", "recipientUuid", "recipientServiceId")
 PRIVATE_FIELD = re.compile(
@@ -181,6 +184,8 @@ async def _send_reply(
     response.raise_for_status()
     try:
         result = response.json()
+        if isinstance(result, list):
+            result = result[0] if result else None
         sent_timestamp = result.get("timestamp") if isinstance(result, dict) else None
         if type(sent_timestamp) in (int, str):
             return int(sent_timestamp)
@@ -195,13 +200,17 @@ async def _process_note(
     timestamp: int,
     attachments: list[dict],
     redactions: tuple[str, ...],
-) -> None:
+) -> list[int]:
+    """Process one voice note and return the timestamps of the bot messages it created."""
     LOG.info("accepted note-to-self, %d audio attachments", len(attachments))
     placeholder_timestamp = None
+    sent: list[int] = []
     try:
         placeholder_timestamp = await _send_reply(client, own_number, "Transcribing…", timestamp)
     except Exception as error:
         _log_error("Transcribing placeholder", error, redactions)
+    if placeholder_timestamp is not None:
+        sent.append(placeholder_timestamp)
 
     quote_timestamp = timestamp
     message = ""
@@ -211,16 +220,130 @@ async def _process_note(
         LOG.info("reply length: %d characters", len(reply))
         for message in split_message(reply):
             edit_timestamp = placeholder_timestamp if quote_timestamp is not None else None
-            await _send_reply(client, own_number, message, quote_timestamp, edit_timestamp)
+            sent_timestamp = await _send_reply(client, own_number, message, quote_timestamp, edit_timestamp)
+            if edit_timestamp is None and sent_timestamp is not None:
+                sent.append(sent_timestamp)
             quote_timestamp = None
     except Exception as error:
         _log_error("Transcription or reply", error, redactions, message)
         try:
-            await _send_reply(
+            sent_timestamp = await _send_reply(
                 client, own_number, "Transcription failed, see logs.", timestamp, placeholder_timestamp
             )
+            if placeholder_timestamp is None and sent_timestamp is not None:
+                sent.append(sent_timestamp)
         except Exception as reply_error:
             _log_error("Failure notification", reply_error, redactions)
+    return sent
+
+
+async def _delete_attachments(
+    client: httpx.AsyncClient, attachments: list[dict], redactions: tuple[str, ...]
+) -> None:
+    for attachment in attachments:
+        attachment_id = attachment.get("id")
+        if not isinstance(attachment_id, str) or attachment_id in {"", ".", ".."}:
+            continue
+        try:
+            response = await client.delete(f"/v1/attachments/{quote(attachment_id, safe='')}")
+            response.raise_for_status()
+        except Exception as error:
+            _log_error("Attachment delete", error, redactions)
+
+
+class DeleteSchedule:
+    """Remote deletes of Note to Self messages, persisted so restarts don't lose them."""
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self.pending: list[dict] = self._load()
+        self.wake = asyncio.Event()
+
+    def _load(self) -> list[dict]:
+        if self.path is None or not self.path.exists():
+            return []
+        try:
+            entries = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            LOG.warning("pending deletes unreadable, starting empty")
+            return []
+        if not isinstance(entries, list):
+            return []
+        return [
+            {"timestamp": entry["timestamp"], "due": float(entry["due"])}
+            for entry in entries
+            if isinstance(entry, dict)
+            and type(entry.get("timestamp")) is int
+            and type(entry.get("due")) in (int, float)
+        ]
+
+    def _save(self) -> None:
+        if self.path is None:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.pending))
+            os.replace(tmp, self.path)
+        except OSError as error:
+            LOG.error("saving pending deletes failed (%s)", type(error).__name__)
+
+    def add(self, timestamps: list[int], delay: int, now: float | None = None) -> None:
+        if delay <= 0 or not timestamps:
+            return
+        due = (time.time() if now is None else now) + delay
+        self.pending.extend({"timestamp": timestamp, "due": due} for timestamp in timestamps)
+        self._save()
+        self.wake.set()
+
+    async def run_due(
+        self,
+        client: httpx.AsyncClient,
+        own_number: str,
+        redactions: tuple[str, ...],
+        now: float | None = None,
+    ) -> None:
+        now = time.time() if now is None else now
+        keep, deleted, dropped = [], 0, 0
+        for entry in self.pending:
+            if entry["due"] > now:
+                keep.append(entry)
+                continue
+            if now - entry["due"] > REMOTE_DELETE_WINDOW:
+                dropped += 1
+                continue
+            try:
+                response = await client.request(
+                    "DELETE",
+                    f"/v1/remote-delete/{own_number}",
+                    json={"recipient": own_number, "timestamp": entry["timestamp"]},
+                )
+                response.raise_for_status()
+                deleted += 1
+            except httpx.HTTPStatusError as error:
+                _log_error("Remote delete", error, redactions)
+                if error.response.status_code >= 500:
+                    keep.append(entry)
+                else:
+                    dropped += 1
+            except Exception as error:
+                _log_error("Remote delete", error, redactions)
+                keep.append(entry)
+        if deleted or dropped:
+            LOG.info("deleted %d messages, dropped %d", deleted, dropped)
+            self.pending = keep
+            self._save()
+
+    async def run(self, client: httpx.AsyncClient, own_number: str, redactions: tuple[str, ...]) -> None:
+        while True:
+            await self.run_due(client, own_number, redactions)
+            next_due = min((entry["due"] for entry in self.pending), default=None)
+            timeout = DELETE_POLL if next_due is None else min(DELETE_POLL, max(0, next_due - time.time()))
+            self.wake.clear()
+            try:
+                await asyncio.wait_for(self.wake.wait(), timeout)
+            except TimeoutError:
+                pass
 
 
 async def _process_queue(
@@ -228,13 +351,20 @@ async def _process_queue(
     client: httpx.AsyncClient,
     own_number: str,
     redactions: tuple[str, ...],
+    deletes: DeleteSchedule | None = None,
+    audio_delay: int = 0,
+    transcript_delay: int = 0,
 ) -> None:
     processed: dict[int, None] = {}
     while True:
         timestamp, attachments = await queue.get()
         try:
             if timestamp not in processed:
-                await _process_note(client, own_number, timestamp, attachments, redactions)
+                sent = await _process_note(client, own_number, timestamp, attachments, redactions)
+                await _delete_attachments(client, attachments, redactions)
+                if deletes is not None:
+                    deletes.add([timestamp], audio_delay)
+                    deletes.add(sent, transcript_delay)
                 processed[timestamp] = None
                 if len(processed) > DEDUPE_LIMIT:
                     del processed[next(iter(processed))]
@@ -285,6 +415,15 @@ async def main() -> None:
         path=f"{api_url.path.rstrip('/')}/v1/receive/{own_number}",
     ))
 
+    delays = {}
+    for name, default in (("AUDIO_DELETE_AFTER", 300), ("TRANSCRIPT_DELETE_AFTER", 1800)):
+        value = os.environ.get(name, "").strip()
+        try:
+            delays[name] = int(value) if value else default
+        except ValueError:
+            raise SystemExit(f"{name} must be a whole number of seconds.") from None
+    deletes = DeleteSchedule(Path(os.environ.get("STATE_DIR") or "/app/data") / "pending_deletes.json")
+
     basic_auth = ""
     if api_url.username or api_url.password:
         basic_auth = base64.b64encode(f"{api_url.username}:{api_url.password}".encode()).decode()
@@ -300,7 +439,11 @@ async def main() -> None:
     async with httpx.AsyncClient(base_url=api_url) as client:
         own_uuid = await _own_uuid(client, own_number)
         async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(_process_queue(queue, client, own_number, redactions))
+            tasks.create_task(deletes.run(client, own_number, redactions))
+            tasks.create_task(_process_queue(
+                queue, client, own_number, redactions,
+                deletes, delays["AUDIO_DELETE_AFTER"], delays["TRANSCRIPT_DELETE_AFTER"],
+            ))
             await _receive(ws_url, queue, own_number, own_uuid, redactions)
 
 
