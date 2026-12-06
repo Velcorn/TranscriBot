@@ -98,24 +98,12 @@ def test_split_long_message():
     assert "".join(parts) == message
 
 
-@pytest.mark.parametrize(
-    ("transcript", "placeholder_response", "edit_timestamp"),
-    [
-        ("hello", httpx.Response(201, json={"timestamp": str(TIMESTAMP + 1)}), TIMESTAMP + 1),
-        ("hello", httpx.Response(201, json=[{"timestamp": str(TIMESTAMP + 1)}]), TIMESTAMP + 1),
-        ("a" * 2000 + "b", httpx.Response(201, json={"timestamp": str(TIMESTAMP + 1)}), TIMESTAMP + 1),
-        (None, httpx.Response(201, json={"timestamp": str(TIMESTAMP + 1)}), TIMESTAMP + 1),
-        ("hello", httpx.Response(500), None),
-        ("hello", httpx.Response(201, json={"timestamp": "invalid"}), None),
-        (None, httpx.Response(201, json={}), None),
-    ],
-)
-def test_process_note(voice_note, monkeypatch, caplog, transcript, placeholder_response, edit_timestamp):
+@pytest.mark.parametrize("transcript", ["hello", "a" * 2000 + "b", None])
+def test_process_note(voice_note, monkeypatch, transcript):
     timestamp, attachments = extract_note_to_self(voice_note, OWN_NUMBER)
     sent = []
     base_payload = {"number": OWN_NUMBER, "recipients": [OWN_NUMBER]}
     quote_fields = {"quote_timestamp": timestamp, "quote_author": OWN_NUMBER}
-    placeholder = {**base_payload, **quote_fields, "message": "Transcribing…"}
 
     def handle_request(request):
         if request.method == "GET":
@@ -124,10 +112,10 @@ def test_process_note(voice_note, monkeypatch, caplog, transcript, placeholder_r
         assert request.method == "POST"
         assert request.url.path == "/v2/send"
         sent.append(json.loads(request.content))
-        return placeholder_response if len(sent) == 1 else httpx.Response(201, json={})
+        return httpx.Response(201, json={})
 
     async def transcribe(path):
-        assert sent == [placeholder]
+        assert sent == []
         assert path.read_bytes() == b"audio"
         if transcript is None:
             raise RuntimeError("transcription error")
@@ -143,24 +131,23 @@ def test_process_note(voice_note, monkeypatch, caplog, transcript, placeholder_r
     asyncio.run(process())
 
     message = transcript if transcript is not None else "Transcription failed, see logs."
-    first = {**base_payload, **quote_fields, "message": message[:2000]}
-    if edit_timestamp is not None:
-        first["edit_timestamp"] = edit_timestamp
-    expected = [placeholder, first]
+    expected = [{**base_payload, **quote_fields, "message": message[:2000]}]
     if message[2000:]:
         expected.append({**base_payload, "message": message[2000:]})
     assert sent == expected
-    if placeholder_response.status_code == 500:
-        assert "Transcribing placeholder failed (HTTP 500)" in caplog.text
+    assert not any("edit_timestamp" in payload for payload in sent)
 
 
-def test_process_note_returns_new_message_timestamps(voice_note, monkeypatch):
-    timestamp, attachments = extract_note_to_self(voice_note, OWN_NUMBER)
-    responses = iter([
+@pytest.mark.parametrize(
+    "response",
+    [
         httpx.Response(201, json=[{"timestamp": str(TIMESTAMP + 1)}]),
-        httpx.Response(201, json=[{"timestamp": str(TIMESTAMP + 2)}]),
-        httpx.Response(201, json=[{"timestamp": str(TIMESTAMP + 3)}]),
-    ])
+        httpx.Response(201, json={"timestamp": str(TIMESTAMP + 1)}),
+    ],
+)
+def test_process_note_returns_new_message_timestamps(voice_note, monkeypatch, response):
+    timestamp, attachments = extract_note_to_self(voice_note, OWN_NUMBER)
+    responses = iter([response, httpx.Response(201, json={"timestamp": "invalid"})])
 
     def handle_request(request):
         if request.method == "GET":
@@ -177,8 +164,7 @@ def test_process_note_returns_new_message_timestamps(voice_note, monkeypatch):
         async with httpx.AsyncClient(transport=transport, base_url="http://signal.test") as client:
             return await _process_note(client, OWN_NUMBER, timestamp, attachments, ())
 
-    # placeholder + overflow part; the edit's own timestamp is not a separate message
-    assert asyncio.run(process()) == [TIMESTAMP + 1, TIMESTAMP + 3]
+    assert asyncio.run(process()) == [TIMESTAMP + 1]
 
 
 def test_delete_attachments():

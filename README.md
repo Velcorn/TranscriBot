@@ -37,7 +37,7 @@ weeks, Signal unlinks it; repeat step 3.
 | `STATE_DIR`      | no       | `/app/data`              |
 
 After transcription the bot deletes the audio from signal-cli's storage straight away.
-It remote-deletes your voice note after `AUDIO_DELETE_AFTER` and its own placeholder/transcript
+It remote-deletes your voice note after `AUDIO_DELETE_AFTER` and its own transcript
 messages after `TRANSCRIPT_DELETE_AFTER`. Setting either to `0` disables that deletion. Pending deletes are kept in
 `STATE_DIR/pending_deletes.json`, so a restart doesn't lose them. Deletes that become more than 24 hours overdue are dropped.
 

@@ -169,17 +169,11 @@ async def _transcribe_attachment(client: httpx.AsyncClient, attachment: dict) ->
 
 
 async def _send_reply(
-    client: httpx.AsyncClient,
-    own_number: str,
-    message: str,
-    timestamp: int | None,
-    edit_timestamp: int | None = None,
+    client: httpx.AsyncClient, own_number: str, message: str, timestamp: int | None
 ) -> int | None:
     payload = {"number": own_number, "recipients": [own_number], "message": message}
     if timestamp is not None:
         payload.update(quote_timestamp=timestamp, quote_author=own_number)
-    if edit_timestamp is not None:
-        payload["edit_timestamp"] = edit_timestamp
     response = await client.post("/v2/send", json=payload)
     response.raise_for_status()
     try:
@@ -201,37 +195,32 @@ async def _process_note(
     attachments: list[dict],
     redactions: tuple[str, ...],
 ) -> list[int]:
-    """Process one voice note and return the timestamps of the bot messages it created."""
-    LOG.info("accepted note-to-self, %d audio attachments", len(attachments))
-    placeholder_timestamp = None
-    sent: list[int] = []
-    try:
-        placeholder_timestamp = await _send_reply(client, own_number, "Transcribing…", timestamp)
-    except Exception as error:
-        _log_error("Transcribing placeholder", error, redactions)
-    if placeholder_timestamp is not None:
-        sent.append(placeholder_timestamp)
+    """Process one voice note and return the timestamps of the bot messages it created.
 
-    quote_timestamp = timestamp
+    No "Transcribing…" placeholder that is later edited: signal-cli resends its stored
+    original when the phone asks for a retry, which brought stale placeholders back.
+    """
+    LOG.info("accepted note-to-self, %d audio attachments", len(attachments))
+    sent: list[int] = []
+
+    async def send(message: str, quote_timestamp: int | None) -> None:
+        sent_timestamp = await _send_reply(client, own_number, message, quote_timestamp)
+        if sent_timestamp is not None:
+            sent.append(sent_timestamp)
+
+    quote_timestamp: int | None = timestamp
     message = ""
     try:
         transcripts = [await _transcribe_attachment(client, attachment) for attachment in attachments]
         reply = "\n\n---\n\n".join(text for text in transcripts if text) or "(no speech detected)"
         LOG.info("reply length: %d characters", len(reply))
         for message in split_message(reply):
-            edit_timestamp = placeholder_timestamp if quote_timestamp is not None else None
-            sent_timestamp = await _send_reply(client, own_number, message, quote_timestamp, edit_timestamp)
-            if edit_timestamp is None and sent_timestamp is not None:
-                sent.append(sent_timestamp)
+            await send(message, quote_timestamp)
             quote_timestamp = None
     except Exception as error:
         _log_error("Transcription or reply", error, redactions, message)
         try:
-            sent_timestamp = await _send_reply(
-                client, own_number, "Transcription failed, see logs.", timestamp, placeholder_timestamp
-            )
-            if placeholder_timestamp is None and sent_timestamp is not None:
-                sent.append(sent_timestamp)
+            await send("Transcription failed, see logs.", timestamp)
         except Exception as reply_error:
             _log_error("Failure notification", reply_error, redactions)
     return sent
