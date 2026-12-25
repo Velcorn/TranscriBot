@@ -1,11 +1,12 @@
 import asyncio
-import base64
 import json
 import logging
 import mimetypes
 import os
 import re
 import time
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import quote
@@ -14,19 +15,20 @@ import httpx
 from websockets import connect
 from websockets.exceptions import InvalidStatus, WebSocketException
 
+import whisper
 
 LOG = logging.getLogger(__name__)
+# A slow /v2/send can deliver before its response arrives, so short timeouts risk duplicates.
+SIGNAL_TIMEOUT = httpx.Timeout(120, connect=5)
 MESSAGE_LIMIT = 2000
 DEDUPE_LIMIT = 200
 REMOTE_DELETE_WINDOW = 24 * 60 * 60
 DELETE_POLL = 60
 DESTINATION_FIELDS = ("destination", "destinationNumber", "destinationUuid", "destinationServiceId")
 RECIPIENT_FIELDS = (*DESTINATION_FIELDS, "recipient", "recipientNumber", "recipientUuid", "recipientServiceId")
-PRIVATE_FIELD = re.compile(
-    r'(?i)("(?:[\w.-]*(?:token|password|secret|key|authorization)[\w.-]*|'
-    r'message|transcript|text|attachment|content|data)"\s*:\s*)"(?:\\.|[^"\\])*"'
-)
-BEARER = re.compile(r"(?i)\b(bearer\s+)\S+")
+RETRY_DELAY = 60
+WAITING_NOTE_AFTER = 300
+LATE_DELETE_AGE = 23 * 60 * 60
 
 
 def _has_other_recipient(message: dict, own_ids: tuple[str, ...]) -> bool:
@@ -112,33 +114,40 @@ async def _own_uuid(client: httpx.AsyncClient, own_number: str) -> str | None:
     return None
 
 
-def _log_error(
-    operation: str, error: Exception, redactions: tuple[str, ...], message: str = ""
-) -> None:
-    if isinstance(error, httpx.HTTPStatusError):
-        response = error.response
-        content_type = response.headers.get("content-type", "").lower()
-        body = response.text if not content_type.startswith(("audio/", "application/octet-stream")) else ""
-        status = response.status_code
-    elif isinstance(error, InvalidStatus):
-        status = error.response.status_code
-        body = (error.response.body or b"").decode("utf-8", errors="replace")
+def _log_error(operation: str, error: Exception) -> None:
+    # Even error bodies and request URLs may contain private message or attachment data.
+    if isinstance(error, (httpx.HTTPStatusError, InvalidStatus)):
+        LOG.error("%s failed (HTTP %s)", operation, error.response.status_code)
     else:
         LOG.error("%s failed (%s)", operation, type(error).__name__)
-        return
 
-    private_values = {
-        form
-        for value in (*redactions, message) if value
-        for form in (value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1])
-    }
-    if private_values:
-        pattern = "|".join(re.escape(value) for value in sorted(private_values, key=len, reverse=True))
-        body = re.sub(pattern, "<redacted>", body)
-    body = PRIVATE_FIELD.sub(r'\1"<redacted>"', body)
-    body = BEARER.sub(r"\1<redacted>", body)
-    body = " ".join(body.splitlines())
-    LOG.error("%s failed (HTTP %s) %.300s", operation, status, body)
+
+def _load(path: Path | None):
+    if path is None or not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError, RecursionError):
+        LOG.warning("State file unreadable, starting empty")
+        return None
+
+
+@contextmanager
+def _atomic_file(path: Path):
+    # NamedTemporaryFile creates a private (0600) file on the same filesystem.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with tmp:
+            yield tmp
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
+def _save(path: Path, data: object) -> None:
+    with _atomic_file(path) as tmp:
+        tmp.write(json.dumps(data).encode())
 
 
 def _attachment_suffix(attachment: dict) -> str:
@@ -151,21 +160,19 @@ def _attachment_suffix(attachment: dict) -> str:
     return mimetypes.guess_extension(content_type) or ".aac"
 
 
-async def _transcribe_attachment(client: httpx.AsyncClient, attachment: dict) -> str:
-    from whisper import transcribe
+def _attachment_url(attachment: dict) -> str | None:
+    key = attachment.get("id")
+    if not isinstance(key, str) or key in {"", ".", ".."}:
+        return None
+    return f"/v1/attachments/{quote(key, safe='')}"
 
-    attachment_id = attachment.get("id")
-    if not isinstance(attachment_id, str) or attachment_id in {"", ".", ".."}:
-        raise ValueError("Missing or invalid attachment ID")
-    with NamedTemporaryFile(suffix=_attachment_suffix(attachment)) as audio:
-        async with client.stream("GET", f"/v1/attachments/{quote(attachment_id, safe='')}") as response:
-            if not response.is_success:
-                await response.aread()
-                response.raise_for_status()
+
+async def _download(client: httpx.AsyncClient, url: str, path: Path) -> None:
+    with _atomic_file(path) as tmp:
+        async with client.stream("GET", url) as response:
+            response.raise_for_status()
             async for chunk in response.aiter_bytes():
-                audio.write(chunk)
-        audio.flush()
-        return await transcribe(Path(audio.name))
+                tmp.write(chunk)
 
 
 async def _send_reply(
@@ -183,61 +190,22 @@ async def _send_reply(
         sent_timestamp = result.get("timestamp") if isinstance(result, dict) else None
         if type(sent_timestamp) in (int, str):
             return int(sent_timestamp)
-    except ValueError:
+    except (ValueError, RecursionError):
         pass
     return None
 
 
-async def _process_note(
-    client: httpx.AsyncClient,
-    own_number: str,
-    timestamp: int,
-    attachments: list[dict],
-    redactions: tuple[str, ...],
-) -> list[int]:
-    """Process one voice note and return the timestamps of the bot messages it created.
-
-    No "Transcribing…" placeholder that is later edited: signal-cli resends its stored
-    original when the phone asks for a retry, which brought stale placeholders back.
-    """
-    LOG.info("accepted note-to-self, %d audio attachments", len(attachments))
-    sent: list[int] = []
-
-    async def send(message: str, quote_timestamp: int | None) -> None:
-        sent_timestamp = await _send_reply(client, own_number, message, quote_timestamp)
-        if sent_timestamp is not None:
-            sent.append(sent_timestamp)
-
-    quote_timestamp: int | None = timestamp
-    message = ""
-    try:
-        transcripts = [await _transcribe_attachment(client, attachment) for attachment in attachments]
-        reply = "\n\n---\n\n".join(text for text in transcripts if text) or "(no speech detected)"
-        LOG.info("reply length: %d characters", len(reply))
-        for message in split_message(reply):
-            await send(message, quote_timestamp)
-            quote_timestamp = None
-    except Exception as error:
-        _log_error("Transcription or reply", error, redactions, message)
-        try:
-            await send("Transcription failed, see logs.", timestamp)
-        except Exception as reply_error:
-            _log_error("Failure notification", reply_error, redactions)
-    return sent
-
-
-async def _delete_attachments(
-    client: httpx.AsyncClient, attachments: list[dict], redactions: tuple[str, ...]
-) -> None:
+async def _delete_attachments(client: httpx.AsyncClient, attachments: list[dict]) -> None:
     for attachment in attachments:
-        attachment_id = attachment.get("id")
-        if not isinstance(attachment_id, str) or attachment_id in {"", ".", ".."}:
+        url = _attachment_url(attachment)
+        if not url or attachment.get("deleted"):
             continue
         try:
-            response = await client.delete(f"/v1/attachments/{quote(attachment_id, safe='')}")
+            response = await client.delete(url)
             response.raise_for_status()
+            attachment["deleted"] = True
         except Exception as error:
-            _log_error("Attachment delete", error, redactions)
+            _log_error("Attachment delete", error)
 
 
 class DeleteSchedule:
@@ -249,13 +217,7 @@ class DeleteSchedule:
         self.wake = asyncio.Event()
 
     def _load(self) -> list[dict]:
-        if self.path is None or not self.path.exists():
-            return []
-        try:
-            entries = json.loads(self.path.read_text())
-        except (OSError, ValueError):
-            LOG.warning("pending deletes unreadable, starting empty")
-            return []
+        entries = _load(self.path)
         if not isinstance(entries, list):
             return []
         return [
@@ -270,10 +232,7 @@ class DeleteSchedule:
         if self.path is None:
             return
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.pending))
-            os.replace(tmp, self.path)
+            _save(self.path, self.pending)
         except OSError as error:
             LOG.error("saving pending deletes failed (%s)", type(error).__name__)
 
@@ -281,92 +240,322 @@ class DeleteSchedule:
         if delay <= 0 or not timestamps:
             return
         due = (time.time() if now is None else now) + delay
-        self.pending.extend({"timestamp": timestamp, "due": due} for timestamp in timestamps)
+        for timestamp in timestamps:
+            entry = self.find(timestamp)
+            if entry is None:
+                self.pending.append({"timestamp": timestamp, "due": due})
+            else:
+                entry["due"] = min(entry["due"], due)
         self._save()
         self.wake.set()
+
+    def find(self, timestamp: int) -> dict | None:
+        return next((e for e in self.pending if e["timestamp"] == timestamp), None)
+
+    def cancel(self, timestamps: set[int]) -> None:
+        keep = [e for e in self.pending if e["timestamp"] not in timestamps]
+        if len(keep) != len(self.pending):
+            self.pending = keep
+            self._save()
 
     async def run_due(
         self,
         client: httpx.AsyncClient,
         own_number: str,
-        redactions: tuple[str, ...],
         now: float | None = None,
     ) -> None:
         now = time.time() if now is None else now
-        keep, deleted, dropped = [], 0, 0
-        for entry in self.pending:
+        deleted = dropped = 0
+        for entry in self.pending.copy():
             if entry["due"] > now:
-                keep.append(entry)
                 continue
             if now - entry["due"] > REMOTE_DELETE_WINDOW:
                 dropped += 1
-                continue
-            try:
-                response = await client.request(
-                    "DELETE",
-                    f"/v1/remote-delete/{own_number}",
-                    json={"recipient": own_number, "timestamp": entry["timestamp"]},
-                )
-                response.raise_for_status()
-                deleted += 1
-            except httpx.HTTPStatusError as error:
-                _log_error("Remote delete", error, redactions)
-                if error.response.status_code >= 500:
-                    keep.append(entry)
-                else:
+            else:
+                try:
+                    response = await client.request(
+                        "DELETE",
+                        f"/v1/remote-delete/{own_number}",
+                        json={"recipient": own_number, "timestamp": entry["timestamp"]},
+                    )
+                    response.raise_for_status()
+                    deleted += 1
+                except httpx.HTTPStatusError as error:
+                    _log_error("Remote delete", error)
+                    if error.response.status_code >= 500:
+                        continue
                     dropped += 1
-            except Exception as error:
-                _log_error("Remote delete", error, redactions)
-                keep.append(entry)
+                except Exception as error:
+                    _log_error("Remote delete", error)
+                    continue
+            self.pending.remove(entry)
+            self._save()
         if deleted or dropped:
             LOG.info("deleted %d messages, dropped %d", deleted, dropped)
-            self.pending = keep
-            self._save()
 
-    async def run(self, client: httpx.AsyncClient, own_number: str, redactions: tuple[str, ...]) -> None:
+    async def run(self, client: httpx.AsyncClient, own_number: str) -> None:
         while True:
-            await self.run_due(client, own_number, redactions)
+            await self.run_due(client, own_number)
             next_due = min((entry["due"] for entry in self.pending), default=None)
-            timeout = DELETE_POLL if next_due is None else min(DELETE_POLL, max(0, next_due - time.time()))
+            timeout = DELETE_POLL if next_due is None else min(DELETE_POLL, next_due - time.time())
             self.wake.clear()
             try:
-                await asyncio.wait_for(self.wake.wait(), timeout)
+                await asyncio.wait_for(self.wake.wait(), timeout if timeout > 0 else DELETE_POLL)
             except TimeoutError:
                 pass
 
 
-async def _process_queue(
-    queue: asyncio.Queue[tuple[int, list[dict]]],
-    client: httpx.AsyncClient,
-    own_number: str,
-    redactions: tuple[str, ...],
-    deletes: DeleteSchedule | None = None,
-    audio_delay: int = 0,
-    transcript_delay: int = 0,
-) -> None:
-    processed: dict[int, None] = {}
-    while True:
-        timestamp, attachments = await queue.get()
+@dataclass
+class Job:
+    timestamp: int
+    attachments: list[dict]
+    first_seen: float
+    transcripts: list[str | None]
+    waiting_sent: bool = False
+    next_try: float = 0
+    copying: bool = True
+    finished: bool = False
+    delete_scheduled: bool = False
+    parts: list[str] = field(default_factory=list)
+    sent: int = 0
+    timestamps: list[int] = field(default_factory=list)
+
+    def audio_name(self, index: int) -> str:
+        return f"{self.timestamp}-{index}{_attachment_suffix(self.attachments[index])}"
+
+    def valid(self) -> bool:
+        return (
+            type(self.timestamp) is int
+            and type(self.first_seen) in (int, float)
+            and type(self.next_try) in (int, float)
+            and all(type(flag) is bool for flag in (
+                self.copying, self.finished, self.delete_scheduled, self.waiting_sent
+            ))
+            and isinstance(self.attachments, list) and bool(self.attachments)
+            and all(isinstance(a, dict) and isinstance(a.get("contentType"), str)
+                    and ("audio" not in a or a["audio"] == self.audio_name(i))
+                    and (self.copying or "audio" in a)
+                    for i, a in enumerate(self.attachments))
+            and isinstance(self.transcripts, list) and len(self.transcripts) == len(self.attachments)
+            and all(t is None or isinstance(t, str) for t in self.transcripts)
+            and isinstance(self.parts, list) and all(isinstance(p, str) for p in self.parts)
+            and type(self.sent) is int and 0 <= self.sent <= len(self.parts)
+            and isinstance(self.timestamps, list) and all(type(t) is int for t in self.timestamps)
+        )
+
+
+class JobQueue:
+    """One copy worker and one transcription worker share state on the event loop."""
+
+    def __init__(self, state: Path, client: httpx.AsyncClient, number: str,
+                 audio_delay: int, transcript_delay: int, max_age: int) -> None:
+        self.client = client
+        self.number = number
+        self.audio_delay = audio_delay
+        self.transcript_delay = transcript_delay
+        self.max_age = max_age
+        self.deletes = DeleteSchedule(state / "pending_deletes.json")
+        self.path = state / "pending_jobs.json"
+        self.audio = state / "audio"
+        self.audio.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.jobs: dict[int, Job] = {}
+        self.recent: list[int] = []
+        self.wake = {True: asyncio.Event(), False: asyncio.Event()}
+        self._restore()
+
+    def _restore(self) -> None:
+        data = _load(self.path)
+        if isinstance(data, dict):
+            recent = data.get("recent")
+            if isinstance(recent, list):
+                self.recent = [t for t in recent if type(t) is int][-DEDUPE_LIMIT:]
+            entries = data.get("jobs")
+            for entry in entries if isinstance(entries, list) else []:
+                try:
+                    job = Job(**entry)
+                    if job.valid():
+                        self.jobs[job.timestamp] = job
+                except (TypeError, ValueError):
+                    LOG.warning("Ignoring invalid job")
+        if self.audio_delay <= 0:
+            for job in self.jobs.values():
+                if self.deletes.find(job.timestamp) is not None:
+                    job.delete_scheduled = False
+            self.deletes.cancel(set(self.jobs) | set(self.recent))
+            if self.jobs:
+                self.save()
+        else:
+            for job in self.jobs.values():
+                if not job.copying and not job.finished and not job.delete_scheduled:
+                    self._schedule_audio(job)
+                    self.save()
+        owned = {a.get("audio") for job in self.jobs.values() for a in job.attachments}
+        for path in self.audio.iterdir():
+            if path.name not in owned and (path.is_file() or path.is_symlink()):
+                path.unlink()
+
+    def save(self) -> None:
+        _save(self.path, {"jobs": [asdict(j) for j in self.jobs.values()], "recent": self.recent})
+
+    def add(self, timestamp: int, attachments: list[dict]) -> None:
+        if timestamp in self.jobs or timestamp in self.recent:
+            return
+        attachments = [{k: a.get(k) for k in ("id", "contentType", "filename")} for a in attachments]
+        self.jobs[timestamp] = Job(timestamp, attachments, time.time(), [None] * len(attachments))
+        self.save()
+        self.wake[True].set()
+
+    async def _copy(self, job: Job) -> None:
+        for i, attachment in enumerate(job.attachments):
+            url = _attachment_url(attachment)
+            if not url:
+                LOG.error("Invalid attachment ID")
+                await self._finish(job, failed=True)
+                return
+            if "audio" not in attachment:
+                name = job.audio_name(i)
+                await _download(self.client, url, self.audio / name)
+                attachment["audio"] = name
+            if not attachment.get("deleted"):
+                self.save()
+            await _delete_attachments(self.client, [attachment])
+        self._schedule_audio(job)
+        job.copying = False
+        job.next_try = 0
+        self.save()
+        self.wake[False].set()
+
+    def _schedule_audio(self, job: Job) -> None:
+        if self.audio_delay > 0:
+            self.deletes.add([job.timestamp], LATE_DELETE_AGE, now=job.timestamp / 1000)
+            job.delete_scheduled = True
+
+    def _quote(self, job: Job) -> int | None:
+        if job.delete_scheduled and self.deletes.find(job.timestamp) is None:
+            return None
+        return job.timestamp
+
+    async def _notify(self, job: Job, message: str) -> None:
         try:
-            if timestamp not in processed:
-                sent = await _process_note(client, own_number, timestamp, attachments, redactions)
-                await _delete_attachments(client, attachments, redactions)
-                if deletes is not None:
-                    deletes.add([timestamp], audio_delay)
-                    deletes.add(sent, transcript_delay)
-                processed[timestamp] = None
-                if len(processed) > DEDUPE_LIMIT:
-                    del processed[next(iter(processed))]
-        finally:
-            queue.task_done()
+            timestamp = await _send_reply(self.client, self.number, message, self._quote(job))
+        except Exception as error:
+            _log_error("Notification", error)
+            return
+        if timestamp is not None:
+            self.deletes.add([timestamp], self.transcript_delay)
+
+    async def _reply(self, job: Job) -> None:
+        for i, attachment in enumerate(job.attachments):
+            if job.transcripts[i] is None:
+                job.transcripts[i] = await whisper.transcribe(self.audio / attachment["audio"])
+                self.save()
+        if not job.parts:
+            reply = "\n\n---\n\n".join(t for t in job.transcripts if t) or "(no speech detected)"
+            job.parts = split_message(reply)
+            self.save()
+        while job.sent < len(job.parts):
+            quote_timestamp = self._quote(job) if job.sent == 0 else None
+            try:
+                timestamp = await _send_reply(
+                    self.client, self.number, job.parts[job.sent], quote_timestamp
+                )
+            except httpx.ReadTimeout:
+                LOG.warning("Reply read timed out, assuming delivery to avoid duplicates")
+                timestamp = None
+            job.sent += 1
+            if timestamp is not None:
+                job.timestamps.append(timestamp)
+            self.save()
+        await self._finish(job)
+
+    async def _finish(self, job: Job, failed: bool = False) -> None:
+        # Persist the terminal state before any cleanup that could be interrupted.
+        if not job.finished:
+            job.finished = True
+            self.save()
+            if failed:
+                await self._notify(job, "Transcription failed, see logs.")
+        for attachment in job.attachments:
+            if "audio" in attachment:
+                (self.audio / attachment["audio"]).unlink(missing_ok=True)
+        await _delete_attachments(self.client, job.attachments)
+        # A missing entry after scheduling means the delete already ran.
+        if not job.delete_scheduled or self.deletes.find(job.timestamp) is not None:
+            self.deletes.add([job.timestamp], self.audio_delay)
+        self.deletes.add(job.timestamps, self.transcript_delay)
+        del self.jobs[job.timestamp]
+        self.recent = (self.recent + [job.timestamp])[-DEDUPE_LIMIT:]
+        self.save()
+
+    async def _attempt(self, job: Job) -> None:
+        if job.finished or time.time() >= job.first_seen + self.max_age:
+            # A crash after the last send can leave only cleanup outstanding.
+            complete = bool(job.parts) and job.sent == len(job.parts)
+            await self._finish(job, failed=not complete)
+            return
+        try:
+            if not job.copying:
+                await self._reply(job)
+            else:
+                await self._copy(job)
+            return
+        except whisper.PermanentError as error:
+            _log_error("Whisper", error.__cause__ or error)
+            await self._finish(job, failed=True)
+            return
+        except whisper.RetryableError as error:
+            _log_error("Whisper", error.__cause__ or error)
+            if not job.waiting_sent and time.time() - job.first_seen >= WAITING_NOTE_AFTER:
+                job.waiting_sent = True
+                self.save()
+                await self._notify(job, "Waiting for the PC, will transcribe when it is back.")
+        except httpx.TransportError as error:
+            _log_error("Download" if job.copying else "Send", error)
+        except httpx.HTTPStatusError as error:
+            _log_error("Download" if job.copying else "Send", error)
+            permanent = error.response.status_code == 404 if job.copying else error.response.is_client_error
+            if permanent:
+                await self._finish(job, failed=True)
+                return
+        job.next_try = time.time() + RETRY_DELAY
+        self.save()
+
+    def _due(self, job: Job) -> float:
+        if job.finished:
+            return job.next_try
+        return min(job.next_try, job.first_seen + self.max_age)
+
+    async def process_due(self, copying: bool) -> None:
+        for job in sorted(self.jobs.values(), key=lambda j: j.first_seen):
+            if job.copying != copying or self._due(job) > time.time():
+                continue
+            try:
+                await self._attempt(job)
+            except Exception as error:
+                _log_error("Job", error)
+                job.next_try = time.time() + RETRY_DELAY
+                try:
+                    self.save()
+                except OSError as save_error:
+                    _log_error("Saving jobs", save_error)
+
+    async def run(self, copying: bool) -> None:
+        wake = self.wake[copying]
+        while True:
+            wake.clear()
+            await self.process_due(copying)
+            due = min((self._due(j) for j in self.jobs.values() if j.copying == copying), default=None)
+            try:
+                await asyncio.wait_for(wake.wait(), None if due is None else due - time.time())
+            except TimeoutError:
+                pass
 
 
 async def _receive(
     ws_url: str,
-    queue: asyncio.Queue[tuple[int, list[dict]]],
+    queue: JobQueue,
     own_number: str,
     own_uuid: str | None,
-    redactions: tuple[str, ...],
 ) -> None:
     backoff = 1
     while True:
@@ -381,15 +570,16 @@ async def _receive(
                         continue
                     note = extract_note_to_self(message, own_number, own_uuid)
                     if note is not None:
-                        queue.put_nowait(note)
+                        queue.add(*note)
         except (OSError, TimeoutError, WebSocketException) as error:
-            _log_error("Signal websocket", error, redactions)
+            _log_error("Signal websocket", error)
         LOG.info("disconnected from Signal, reconnecting in %d seconds", backoff)
         await asyncio.sleep(backoff)
         backoff = min(backoff * 2, 60)
 
 
 async def main() -> None:
+    whisper.validate_url()
     own_number = os.environ.get("SIGNAL_NUMBER", "")
     if not re.fullmatch(r"\+[1-9][0-9]{1,14}", own_number):
         raise SystemExit("SIGNAL_NUMBER must be your phone number in E.164 format.")
@@ -405,35 +595,25 @@ async def main() -> None:
     ))
 
     delays = {}
-    for name, default in (("AUDIO_DELETE_AFTER", 300), ("TRANSCRIPT_DELETE_AFTER", 1800)):
+    for name, default in (("AUDIO_DELETE_AFTER", 300), ("TRANSCRIPT_DELETE_AFTER", 1800), ("JOB_MAX_AGE", 86400)):
         value = os.environ.get(name, "").strip()
         try:
             delays[name] = int(value) if value else default
         except ValueError:
             raise SystemExit(f"{name} must be a whole number of seconds.") from None
-    deletes = DeleteSchedule(Path(os.environ.get("STATE_DIR") or "/app/data") / "pending_deletes.json")
-
-    basic_auth = ""
-    if api_url.username or api_url.password:
-        basic_auth = base64.b64encode(f"{api_url.username}:{api_url.password}".encode()).decode()
-    redactions = (
-        os.environ.get("OVH_API_KEY", ""),
-        api_url.username,
-        api_url.password,
-        basic_auth,
-        *(value for _, value in api_url.params.multi_items()),
-    )
+    if delays["JOB_MAX_AGE"] <= 0:
+        raise SystemExit("JOB_MAX_AGE must be greater than zero.")
+    state = Path(os.environ.get("STATE_DIR") or "/app/data")
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    queue: asyncio.Queue[tuple[int, list[dict]]] = asyncio.Queue()
-    async with httpx.AsyncClient(base_url=api_url) as client:
+    async with httpx.AsyncClient(base_url=api_url, timeout=SIGNAL_TIMEOUT) as client:
+        queue = JobQueue(state, client, own_number, delays["AUDIO_DELETE_AFTER"],
+                         delays["TRANSCRIPT_DELETE_AFTER"], delays["JOB_MAX_AGE"])
         own_uuid = await _own_uuid(client, own_number)
         async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(deletes.run(client, own_number, redactions))
-            tasks.create_task(_process_queue(
-                queue, client, own_number, redactions,
-                deletes, delays["AUDIO_DELETE_AFTER"], delays["TRANSCRIPT_DELETE_AFTER"],
-            ))
-            await _receive(ws_url, queue, own_number, own_uuid, redactions)
+            tasks.create_task(queue.deletes.run(client, own_number))
+            tasks.create_task(queue.run(copying=True))
+            tasks.create_task(queue.run(copying=False))
+            await _receive(ws_url, queue, own_number, own_uuid)
 
 
 if __name__ == "__main__":

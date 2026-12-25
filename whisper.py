@@ -1,27 +1,57 @@
+import logging
 import os
 from pathlib import Path
 
 import httpx
 
-OVH_API_KEY = os.environ["OVH_API_KEY"]
-WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "whisper-large-v3-turbo")
-# Empty = let Whisper auto-detect the language per message (handles German and English).
+LOG = logging.getLogger(__name__)
+WHISPER_URL = os.environ.get("WHISPER_URL", "").strip()
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "").strip() or "whisper-large-v3"
 LANGUAGE = os.environ.get("LANGUAGE", "").strip()
-OVH_URL = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/audio/transcriptions"
+
+
+class RetryableError(Exception):
+    pass
+
+
+class PermanentError(Exception):
+    pass
+
+
+def validate_url() -> None:
+    try:
+        url = httpx.URL(WHISPER_URL)
+        if url.scheme in ("http", "https") and url.host:
+            return
+    except httpx.InvalidURL:
+        pass
+    raise SystemExit("WHISPER_URL is required and must be an HTTP or HTTPS URL.")
 
 
 async def transcribe(path: Path) -> str:
-    """Sends the audio file to the OVHcloud Whisper endpoint and returns the text."""
     data = {"model": WHISPER_MODEL}
     if LANGUAGE:
         data["language"] = LANGUAGE
-    async with httpx.AsyncClient(timeout=300) as client:
-        with path.open("rb") as f:
-            r = await client.post(
-                OVH_URL,
-                headers={"Authorization": f"Bearer {OVH_API_KEY}"},
-                data=data,
-                files={"file": (path.name, f)},
-            )
-    r.raise_for_status()
-    return r.json()["text"].strip()
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=5)) as client:
+            with path.open("rb") as audio:
+                response = await client.post(
+                    WHISPER_URL, auth=None, data=data, files={"file": (path.name, audio)}
+                )
+        response.raise_for_status()
+    except httpx.TransportError as error:
+        raise RetryableError from error
+    except httpx.HTTPStatusError as error:
+        if response.status_code == 400:
+            raise PermanentError from error
+        if response.is_client_error:
+            LOG.error("Whisper configuration error (HTTP %d)", response.status_code)
+        raise RetryableError from error
+
+    try:
+        result = response.json()
+    except (ValueError, RecursionError) as error:
+        raise RetryableError from error
+    if not isinstance(result, dict) or not isinstance(result.get("text"), str):
+        raise RetryableError
+    return " ".join(result["text"].split())
